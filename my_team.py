@@ -193,7 +193,6 @@ class DefensiveReflexAgent(ReflexCaptureAgent):
 class OffensiveAStarAgent(ReflexCaptureAgent):
     def register_initial_state(self, game_state):
         super().register_initial_state(game_state)
-        # Override to add home_border
         width = game_state.data.layout.width
         height = game_state.data.layout.height
         border_x = (width // 2) - 1 if self.red else (width // 2)
@@ -209,17 +208,66 @@ class OffensiveAStarAgent(ReflexCaptureAgent):
 
     def choose_action(self, game_state):
         my_state = game_state.get_agent_state(self.index)
-        my_pos = game_state.get_agent_position(self.index)
+        my_pos = nearest_point(game_state.get_agent_position(self.index))
         food_list = self.get_food(game_state).as_list()
+        capsules = self.get_capsules(game_state)
 
-        # find ghosts
         enemies = [game_state.get_agent_state(i) for i in self.get_opponents(game_state)]
-        ghosts = [
-            nearest_point(e.get_position()) for e in enemies
-            if not e.is_pacman and e.get_position() is not None and e.scared_timer <= 1
+
+        # Scared timers are visible globally even in fog of war
+        scared_timers = [e.scared_timer for e in enemies if e.scared_timer > 0]
+        any_scared = len(scared_timers) > 0
+        min_scared = min(scared_timers) if any_scared else 0
+        safely_scared = any_scared and min_scared > 3
+
+        ghosts = []
+        close_scared_ghosts = []
+
+        for e in enemies:
+            pos = e.get_position()
+            if not e.is_pacman and pos is not None:
+                g_pos = nearest_point(pos)
+                dist = self.get_maze_distance(my_pos, g_pos)
+                if e.scared_timer <= 1:
+                    ghosts.append(g_pos)
+                elif dist <= 3 and e.scared_timer > dist + 1:
+                    close_scared_ghosts.append(g_pos)
+
+        # Check remaining time (each agent gets ~1/4 of total timeleft turns)
+        moves_left = game_state.data.timeleft // 4
+        min_home_dist = min(self.get_maze_distance(my_pos, b) for b in self.home_border)
+        running_out_of_time = my_state.num_carrying > 0 and moves_left <= min_home_dist + 4
+
+        adjacent_food = [f for f in food_list if self.get_maze_distance(my_pos, f) == 1]
+        closest_ghost = min((self.get_maze_distance(my_pos, g) for g in ghosts), default=float('inf'))
+
+        # Prioritize capsules when ghosts are active and a capsule is nearby (<= 4, or <= 6 if pressured)
+        capsule_range = 6 if closest_ghost <= 4 else 4
+        nearby_capsules = [
+            c for c in capsules
+            if not safely_scared and self.get_maze_distance(my_pos, c) <= capsule_range
         ]
 
-        if my_state.num_carrying >= 3 or len(food_list) <= 2:
+        # Carry up to 5 when ghosts are safely scared (up to 7 if safe adjacent food); 3 normally (up to 5)
+        base_limit = 5 if safely_scared else 3
+        max_exception_limit = 7 if safely_scared else 5
+
+        # 1. Urgent end-of-game retreat if carrying at least 1 dot
+        if running_out_of_time:
+            goals = self.home_border
+        # 2. Eat nearby scared ghost if safe to reach before timer expires
+        elif close_scared_ghosts:
+            goals = close_scared_ghosts
+        # 3. Grab nearby power capsule when active defenders are on the map
+        elif nearby_capsules:
+            goals = nearby_capsules
+        # 4. Base carry limit, with a safe greedy exception if food is 1 step away and ghosts > 5 tiles out
+        elif my_state.num_carrying >= base_limit and len(food_list) > 2:
+            if my_state.num_carrying < max_exception_limit and adjacent_food and closest_ghost > 5:
+                goals = adjacent_food
+            else:
+                goals = self.home_border
+        elif len(food_list) <= 2 or (my_state.num_carrying > 3 and any_scared and min_scared <= 3):
             goals = self.home_border
         else:
             goals = food_list
@@ -229,8 +277,9 @@ class OffensiveAStarAgent(ReflexCaptureAgent):
 
         if path:
             return path[0]
-        
+
         return Directions.STOP
+
 
 class DefensiveAStarAgent(ReflexCaptureAgent):
 
@@ -241,16 +290,27 @@ class DefensiveAStarAgent(ReflexCaptureAgent):
         self.mid_y = height // 2
         border_x = (width // 2) - 1 if self.red else (width // 2)
 
-        # Block enemy territory
+        # Block enemy territory during normal patrolling
         enemy_xs = range(border_x + 1, width) if self.red else range(0, border_x)
         self.enemy_territory = {(x, y) for x in enemy_xs for y in range(height)}
 
-        # Vertical defense zone (within 3 steps of border)
-        xs = [border_x - d for d in range(4)] if self.red else [border_x + d for d in range(4)]
-        self.patrol_zone = [
-            (x, y) for x in xs for y in range(height)
-            if not game_state.has_wall(x, y)
+        # Find open border crossings
+        other_x = border_x + 1 if self.red else border_x - 1
+        entrances = [
+            (border_x, y) for y in range(height)
+            if not game_state.has_wall(border_x, y)
+            and not game_state.has_wall(other_x, y)
         ]
+        if not entrances:
+            entrances = [
+                (border_x, y) for y in range(height)
+                if not game_state.has_wall(border_x, y)
+            ]
+
+        # Pick ~4 evenly spaced patrol points along the border
+        step = max(1, len(entrances) // 4)
+        self.patrol_points = entrances[::step]
+        self.patrol_idx = 0
         self.patrol_target = None
 
     def a_star_heuristic(self, state, problem):
@@ -263,7 +323,7 @@ class DefensiveAStarAgent(ReflexCaptureAgent):
         opponents = self.get_opponents(game_state)
         enemies = [game_state.get_agent_state(i) for i in opponents]
 
-        # 1. If an enemy Pacman is visible, chase
+        # 1. If an enemy Pacman is visible, allow crossing border walls to pursue
         visible = [
             nearest_point(e.get_position()) for e in enemies
             if e.is_pacman and e.get_position() is not None
@@ -271,34 +331,25 @@ class DefensiveAStarAgent(ReflexCaptureAgent):
         if visible:
             self.patrol_target = None
             goals = visible
+            blocked = set()
         else:
-            # 2. Pick a patrol point in the 3-tile zone and stick to it until reached
+            # 2. Stay strictly in own territory while patrolling
             if self.patrol_target is None or my_pos == self.patrol_target:
-                dists = game_state.get_agent_distances()
-                min_dist = min(dists[i] for i in opponents)
-
-                if min_dist > 10:
-                    if my_pos[1] < self.mid_y:
-                        candidates = [p for p in self.patrol_zone if p[1] >= self.mid_y]
-                    else:
-                        candidates = [p for p in self.patrol_zone if p[1] < self.mid_y]
-                else:
-                    candidates = [p for p in self.patrol_zone if abs(p[1] - my_pos[1]) <= 3]
-
-                if not candidates:
-                    candidates = self.patrol_zone
-                self.patrol_target = min(candidates, key=lambda p: self.get_maze_distance(my_pos, p))
-
+                self.patrol_idx = (self.patrol_idx + 1) % len(self.patrol_points)
+                self.patrol_target = self.patrol_points[self.patrol_idx]
             goals = [self.patrol_target]
+            blocked = self.enemy_territory
 
-        problem = search.FoodSearchProblem(game_state, my_pos, goals, blocked=self.enemy_territory)
+        problem = search.FoodSearchProblem(game_state, my_pos, goals, blocked=blocked)
         path = search.a_star_search(problem, self.a_star_heuristic)
 
         if path:
             return path[0]
-        
+
         return Directions.STOP
 
+
+    
 ##### From LAB 2 - a* with minimax & alphabeta when critic
  
 class OffensiveMinimaxAgent(OffensiveAStarAgent):
@@ -376,31 +427,71 @@ class OffensiveMinimaxAgent(OffensiveAStarAgent):
         my_state = game_state.get_agent_state(self.index)
         new_pos = nearest_point(my_state.get_position())
         new_food = self.get_food(game_state).as_list()
+        capsules = self.get_capsules(game_state)
 
         if new_pos == self.start:
             return -9999
 
-        score = self.get_score(game_state) * 200 + my_state.num_carrying * 50
+        enemies = [game_state.get_agent_state(i) for i in self.get_opponents(game_state)]
+        scared_timers = [e.scared_timer for e in enemies if e.scared_timer > 0]
+        any_scared = len(scared_timers) > 0
+        min_scared = min(scared_timers) if any_scared else 0
+        safely_scared = any_scared and min_scared > 3
+        base_limit = 5 if safely_scared else 3
 
-        if my_state.num_carrying >= 3 or len(new_food) <= 2:
-            min_home = min(self.get_maze_distance(new_pos, b) for b in self.home_border)
-            score += 20.0 / (min_home + 1)
+        # Check distances to active ghosts first
+        min_active_ghost_dist = float('inf')
+        ghost_penalty = 0
+        scared_bonus = 0
+
+        for enemy in enemies:
+            ghost_pos = enemy.get_position()
+            if ghost_pos is not None and not enemy.is_pacman:
+                ghost_dist = self.get_maze_distance(new_pos, nearest_point(ghost_pos))
+                if enemy.scared_timer <= 1:
+                    min_active_ghost_dist = min(min_active_ghost_dist, ghost_dist)
+                    if ghost_dist <= 1:
+                        return -9999
+                    elif ghost_dist == 2:
+                        ghost_penalty += 120
+                    elif ghost_dist == 3:
+                        ghost_penalty += 40
+                    else:
+                        ghost_penalty += 10.0 / ghost_dist
+                elif ghost_dist <= 3 and enemy.scared_timer > ghost_dist + 1:
+                    scared_bonus += 30.0 / (ghost_dist + 1)
+
+        # Keep carrying bonus modest during danger so Pacman doesn't dive into traps for 1 more dot
+        score = self.get_score(game_state) * 200 + my_state.num_carrying * 15
+        score -= ghost_penalty
+        score += scared_bonus
+
+        moves_left = game_state.data.timeleft // 4
+        min_home = min(self.get_maze_distance(new_pos, b) for b in self.home_border)
+        running_out_of_time = my_state.num_carrying > 0 and moves_left <= min_home + 4
+
+        # Strong incentive to grab a capsule when being chased by active ghosts
+        if capsules and not safely_scared:
+            min_cap = min(self.get_maze_distance(new_pos, c) for c in capsules)
+            score += 80.0 / (min_cap + 1)
+
+        # If carrying any dot while chased (ghost <= 4), or hitting normal limits, prioritize escaping home!
+        under_pressure_with_food = my_state.num_carrying > 0 and min_active_ghost_dist <= 4
+        if (running_out_of_time
+                or under_pressure_with_food
+                or my_state.num_carrying >= base_limit
+                or len(new_food) <= 2
+                or (my_state.num_carrying > 3 and any_scared and min_scared <= 3)):
+            score += 90.0 / (min_home + 1)
         elif new_food:
             min_food = min(self.get_maze_distance(new_pos, f) for f in new_food)
             score += 10.0 / (min_food + 1)
 
-        # Panic if ghost is close
-        for i in self.get_opponents(game_state):
-            enemy = game_state.get_agent_state(i)
-            ghost_pos = enemy.get_position()
-            if ghost_pos is not None and not enemy.is_pacman and enemy.scared_timer <= 1:
-                ghost_dist = self.get_maze_distance(new_pos, nearest_point(ghost_pos))
-                if ghost_dist <= 1:
-                    return -9999
-                elif ghost_dist == 2:
-                    score -= 40
-                else:
-                    score -= 10.0 / ghost_dist
+        # Penalize 1-exit dead ends when an active ghost is nearby
+        if my_state.is_pacman and min_active_ghost_dist <= 4:
+            exits = len([a for a in game_state.get_legal_actions(self.index) if a != Directions.STOP])
+            if exits <= 1:
+                score -= 150
 
         return score
 
@@ -505,14 +596,14 @@ class DefensiveAlphaBetaAgent(DefensiveAStarAgent):
         my_state = game_state.get_agent_state(self.index)
         my_pos = nearest_point(my_state.get_position())
 
-        if my_pos in self.enemy_territory or my_state.is_pacman:
-            return -9999
-
-        score = self.get_score(game_state) * 200
-
         enemies = [game_state.get_agent_state(i) for i in self.get_opponents(game_state)]
         invaders = [e for e in enemies if e.is_pacman and e.get_position() is not None]
 
+        # Only forbid crossing into enemy territory when NOT pursuing an active invader
+        if not invaders and (my_pos in self.enemy_territory or my_state.is_pacman):
+            return -9999
+
+        score = self.get_score(game_state) * 200
         score -= len(invaders) * 1000
 
         if invaders:
@@ -523,7 +614,7 @@ class DefensiveAlphaBetaAgent(DefensiveAStarAgent):
             if my_state.scared_timer > 0:
                 score -= abs(min_invader_dist - 2) * 25
             else:
-                score -= min_invader_dist * 15
+                score -= min_invader_dist * 35
         else:
             border_enemies = [e for e in enemies if e.get_position() is not None]
             if border_enemies:
@@ -534,5 +625,3 @@ class DefensiveAlphaBetaAgent(DefensiveAStarAgent):
                 score -= min_border_dist * 5
 
         return score
-
-    
