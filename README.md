@@ -1,6 +1,6 @@
 # Team Information
 
-**Course:** _[fill your course code and name]_
+**Course:** _[Artificial Intelligence UPF]_
 
 **Semester:** Semester _[1]_, _[2026]_
 
